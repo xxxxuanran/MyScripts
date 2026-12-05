@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         BiliLive真原画
-// @version      2026.11.26.2
+// @version      2026.12.05.1
 // @author       AsakiSama
 // @match        https://live.bilibili.com/*
 // @match        https://www.bilibili.com/blackboard/live/*
@@ -9,11 +9,9 @@
 // @grant        unsafeWindow
 // @grant        GM_setValue
 // @grant        GM_getValue
-// @grant        GM_listValues
-// @grant        GM_deleteValue
+// @grant        GM_info
 // @grant        GM_registerMenuCommand
 // @grant        GM_addValueChangeListener
-// @grant        GM_info
 // @description
 // ==/UserScript==
 
@@ -36,10 +34,15 @@
     // undefined 表示还未发出首次播放请求，null 表示首次请求缺少 room_id。
     let roomId;
     // 当前标签页只保存最终用于请求的原画流名和有效 sk。
-    const stream = { streamName: null, sk: null };
+    let currentStream = { streamName: null, sk: null };
     const scriptVersion = GM_info.script.version;
+    const cdnSetting = 'cdnHostMap';
+    const timingSetting = 'segmentTimingEnabled';
+    const balancingSetting = 'loadBalancingEnabled';
+    if (GM_getValue('version', null) !== scriptVersion) GM_setValue('version', scriptVersion);
+
     let cn01Host = loadCn01Host();
-    GM_addValueChangeListener('cdnHostMap', (_key, _oldValue, value, remote) => {
+    GM_addValueChangeListener(cdnSetting, (_key, _oldValue, value, remote) => {
         if (remote) cn01Host = validHost(value?.Bili) ? value.Bili : null;
     });
 
@@ -53,17 +56,9 @@
         }
     }
 
-    /** 读取已保存的 CN01，空记录返回 null，版本不匹配时先清空 GM 存储。 */
     function loadCn01Host() {
         try {
-            if (GM_getValue('version', null) !== scriptVersion) {
-                for (const key of GM_listValues()) {
-                    GM_deleteValue(key);
-                }
-                GM_setValue('version', scriptVersion);
-                return null;
-            }
-            const host = GM_getValue('cdnHostMap', null)?.Bili;
+            const host = GM_getValue(cdnSetting, null)?.Bili;
             return validHost(host) ? host : null;
         } catch (error) {
             console.log('[BiliLive真原画] 加载 CN01 节点失败', error);
@@ -75,7 +70,7 @@
     function setCn01Host(host) {
         if (cn01Host === host) return;
         try {
-            GM_setValue('cdnHostMap', { Bili: host });
+            GM_setValue(cdnSetting, { Bili: host });
             cn01Host = host;
         } catch (error) {
             console.log('[BiliLive真原画] 保存 CN01 节点失败', error);
@@ -92,7 +87,7 @@
         if (!isCn01Host(host)) return;
         // 其他标签页可能刚写入，变更通知尚未到达。
         try {
-            const stored = GM_getValue('cdnHostMap', null)?.Bili;
+            const stored = GM_getValue(cdnSetting, null)?.Bili;
             if (validHost(stored)) cn01Host = stored;
             else setCn01Host(host);
         } catch (error) {
@@ -134,15 +129,15 @@
     }
 
     /** 固定 Bili 路线与百度分片使用请求 ID，查询参数从播放记录取值。 */
-    function buildStreamUrl(host, mediaPath, useFixedLine) {
+    function buildStreamUrl(host, mediaPath, useFixedLine, sk) {
         const id = useFixedLine || /gotcha207b?\./i.test(host) || true ? requestId : '';
         const url = new URL(`https://${host}/live-bvc/${id}/${mediaPath}`);
 
         // if (mediaPath.endsWith('.m3u8') && /gotcha204[^.]*\./i.test(host)) {
         //     url.searchParams.set('dispatch_from', 'ztc9.9.9.9');
         // }
-        if (stream.sk !== null) {
-            url.searchParams.set('sk', stream.sk);
+        if (sk !== null) {
+            url.searchParams.set('sk', sk);
         }
         return url.href;
     }
@@ -182,7 +177,6 @@
             logSegmentDuration(message, duration);
         }
     }
-    const timingSetting = 'segmentTimingEnabled';
     let timingObserver = null;
     let timingMenuId;
 
@@ -203,14 +197,25 @@
     GM_addValueChangeListener(timingSetting, (_key, _oldValue, value) => setSegmentTiming(value === true));
     setSegmentTiming(GM_getValue(timingSetting, false) === true);
 
+    let loadBalancingEnabled;
+    let balancingMenuId;
+    function setLoadBalancing(value) {
+        loadBalancingEnabled = value !== false;
+        const label = loadBalancingEnabled ? '关闭均衡负载' : '开启均衡负载';
+        balancingMenuId = GM_registerMenuCommand(label, () => GM_setValue(balancingSetting, !loadBalancingEnabled), { id: balancingMenuId });
+    }
+
+    GM_addValueChangeListener(balancingSetting, (_key, _oldValue, value) => setLoadBalancing(value));
+    setLoadBalancing(GM_getValue(balancingSetting, true));
+
     /** 从首次播放信息请求锁定房间号，并应用该房间的显式流名配置。 */
     function readRoomId(url) {
         roomId = url.searchParams.get('room_id');
         const specialStreamName = specialStreamNames.get(roomId);
-        if (specialStreamName) stream.streamName = specialStreamName;
+        if (specialStreamName) currentStream = { streamName: specialStreamName, sk: currentStream.sk };
     }
 
-    /** 从首次合格媒体请求取得原画流名，四种原画后缀保留，转码后缀从末尾移除。 */
+    /** 从媒体地址取得原画流名，四种原画后缀保留，转码后缀从末尾移除。 */
     function getOriginStreamName(url) {
         const streamName = /\/(live_[^./]+)/.exec(url.pathname)[1];
         const suffix = url.searchParams.get('suffix');
@@ -276,15 +281,23 @@
 
         if (!/^\/live-bvc\/(?:\d*\/)?live_[^./]/.test(url.pathname)) return originalFetch.apply(this, arguments);
         if (cn01Host === null) learnCn01Host(url.hostname);
-        stream.streamName ??= getOriginStreamName(url);
+        if (currentStream.streamName === null || (isPlaylist && !specialStreamNames.has(roomId))) {
+            const streamName = getOriginStreamName(url);
+            if (streamName !== currentStream.streamName) currentStream = { streamName, sk: null };
+        }
+        // 重试可读取同一流轮换后的 sk；播放列表换流时，在途请求仍引用原记录。
+        const stream = currentStream;
         const sk = url.searchParams.get('sk');
         if (sk && /^[0-9a-z]{32}$/.test(sk)) stream.sk = sk;
         const mediaPath = `${stream.streamName}/${file}`;
         const useFixedLine = isPlaylist || /^h\d+\.m4s$/.test(file);
-        const host = useFixedLine ? CdnHost.Bili : chooseCdnHost(url.hostname);
         // 继承调用方的 RequestInit，仅覆盖媒体请求的重定向模式。
         const mediaInit = Object.create(init ?? null, { redirect: { value: 'follow' } });
-        const firstUrl = buildStreamUrl(host, mediaPath, useFixedLine);
+        if (!useFixedLine && !loadBalancingEnabled) {
+            return fetchAt(buildStreamUrl(url.host, mediaPath, useFixedLine, stream.sk), mediaInit);
+        }
+        const host = useFixedLine ? CdnHost.Bili : chooseCdnHost(url.hostname);
+        const firstUrl = buildStreamUrl(host, mediaPath, useFixedLine, stream.sk);
         const observer = isPlaylist ? null : timingObserver;
         const start = observer ? performance.now() : 0;
         const pendingResponse = fetchAt(firstUrl, mediaInit);
@@ -308,7 +321,7 @@
                 console.log(`${prefix} ${failure}`);
             }
         }
-        return fetchAt(buildStreamUrl(retryHost, mediaPath, useFixedLine), mediaInit);
+        return fetchAt(buildStreamUrl(retryHost, mediaPath, useFixedLine, stream.sk), mediaInit);
     };
 
     unsafeWindow.BiliLiveCDN = {
